@@ -68,10 +68,6 @@ export default function selfVerify(pi: ExtensionAPI) {
     label: "Self-Verify",
     description: "Generate independent read-only candidate solutions, rank them with a logprob verifier, and return the winner. Candidate subprocesses are read-only; the tool writes local ignored selection artifacts.",
     promptSnippet: "Generate and rank read-only candidate solutions before implementing a high-stakes task",
-    promptGuidelines: [
-      "Use self_verify when a task benefits from independent candidate solutions before implementation.",
-      "Treat self_verify output as a selection aid; still inspect, test, and independently review the winning candidate.",
-    ],
     parameters,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const result = await execute(params, { cwd: ctx.cwd, model: ctx.model, signal }, (message) => {

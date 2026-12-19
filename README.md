@@ -82,18 +82,19 @@ pivot. Put non-secret defaults in `.pi/settings.json` or
 }
 ```
 
-This is the complete safe settings template. `effort` applies only to
-DeepSeek; `project`, `location`, and `thinkingBudget` apply only to Vertex.
-Delete fields for backends you do not use. Project settings override global
-settings. For matching values, precedence is tool argument, environment,
-project setting, global setting, then the default.
+This is the complete safe settings template. `provider` may be `vertex`,
+`typesafe`, or `opencode-go`; `effort` applies only to DeepSeek; `project`,
+`location`, and `thinkingBudget` apply only to Vertex. Delete fields for
+backends you do not use. Project settings override global settings. For
+matching values, precedence is tool argument, environment, project setting,
+global setting, then the default.
 
 Endpoint and authentication values are deliberately environment/Pi-auth only:
 a repository settings file must not select where a stored credential is sent.
 
 | Variable | Settings key | Purpose |
 | --- | --- | --- |
-| `VERIFIER_PROVIDER` | `provider` | `vertex` for Vertex Gemini; optionally `together`, `cerebras`, `fireworks`, `openrouter`, or `openai-compatible` |
+| `VERIFIER_PROVIDER` | `provider` | `vertex` for Vertex Gemini, `opencode-go` for OpenCode Go System One, `typesafe`, or optionally `together`, `cerebras`, `fireworks`, `openrouter`, or `openai-compatible` |
 | `VERIFIER_MODEL` | `model` | Verifier model id |
 | `VERIFIER_TOP_LOGPROBS` | `topLogprobs` | Alternatives per token, `1`–`20` (default `20`) |
 | `VERIFIER_MAX_TOKENS` | `maxTokens` | Generic verifier output budget |
@@ -109,13 +110,15 @@ a repository settings file must not select where a stored credential is sent.
 | `VERIFIER_AUTH_PROVIDER` | — | Explicit Pi `/login` provider id for stored API-key reuse with a custom HTTPS endpoint; environment only |
 | `VERTEX_BASE_URL` | — | Full Vertex `:generateContent` URL; environment only |
 | `VERIFIER_API_KEY`, `OPENAI_API_KEY`, or `DEEPSEEK_API_KEY` | — | OpenAI-compatible API key; environment/Pi auth only. `VERIFIER_API_KEY` goes to any verifier endpoint; `DEEPSEEK_API_KEY` only to `api.deepseek.com`; `OPENAI_API_KEY` only to `api.openai.com` or the `OPENAI_BASE_URL` endpoint |
+| `OPENCODE_API_KEY` | — | OpenCode Go verifier key; environment/Pi auth only. Only sent to `opencode.ai` |
 | `VERTEX_API_KEY` or `GOOGLE_API_KEY` | — | Vertex API key; environment only |
 | `VERTEX_ACCESS_TOKEN` or `GOOGLE_OAUTH_ACCESS_TOKEN` | — | Vertex OAuth access token; environment only |
 
 Without an explicit key, the extension reuses a stored API-key credential
 configured with Pi's `/login deepseek` flow. It reads that credential through
 Pi's auth API; it does not duplicate or print the auth file. Each verifier
-request has a fixed five-minute deadline. OAuth credentials such as
+request has a fixed five-minute deadline. Transient HTTP 429 and 5xx responses
+are retried with exponential backoff, up to five times. OAuth credentials such as
 `openai-codex` are valid for candidate generation, but are not interchangeable
 with a DeepSeek/OpenAI-compatible logprob API key. Vertex uses
 `VERTEX_API_KEY` or Application Default Credentials. OpenAI-compatible remote
@@ -149,6 +152,30 @@ VERIFIER_PROVIDER=typesafe pi
 
 and run `/self-verify <task>` as usual. To make it the project default, put
 `"provider": "typesafe"` under `verify` in `.pi/settings.json`.
+
+**OpenCode Go (optional, cheap).** Set `VERIFIER_PROVIDER=opencode-go` (or
+`"provider": "opencode-go"` in `verify` settings) to score each candidate with
+OpenCode Go's System One endpoint (`https://opencode.ai/inference/go/systemone/v1/systemone`).
+It uses `jev-1.14` by default; override with `VERIFIER_MODEL=jev-*`. The key
+comes from `OPENCODE_API_KEY`, or from Pi's stored API-key credential after
+`/login opencode`; it is only sent to `opencode.ai`. Like TypeSafe, it asks one
+Correctness question per candidate instead of running a pairwise tournament, so
+`evals` and `pivots` do not apply. Decision requests do not need a session
+header. Create the API key in the OpenCode Console from a workspace with a Go
+subscription, then run:
+
+```bash
+export OPENCODE_API_KEY=oc_sk_...
+VERIFIER_PROVIDER=opencode-go pi
+```
+
+If you use `verify` settings instead, put `"provider": "opencode-go"` under
+`verify` in `.pi/settings.json`.
+
+OpenCode Go's Chat Completions route is not used for the DeepSeek tournament
+verifier: its logprob support is intermittent (`logprobs are not supported by
+the cell router yet`). Use `opencode-go` with System One, or another logprob
+provider, for that verifier.
 
 The verifier accepts any OpenAI-compatible endpoint that returns
 `choices[0].logprobs.content` and `top_logprobs`:
@@ -233,8 +260,8 @@ runtime dependency is bundled.
 `bench/bench.ts` measures how often a verifier picks a candidate that passes the
 hidden tests of MBPP+ or HumanEval+ (`BENCH_DATASET=humanevalplus`). It is
 development-only and not part of the published package. It needs `uv`,
-`DEEPSEEK_API_KEY`, and network access, and it runs model-written Python
-locally without a sandbox.
+`DEEPSEEK_API_KEY` or `OPENCODE_API_KEY` (OpenCode Go transport), and network
+access, and it runs model-written Python locally without a sandbox.
 
 ```bash
 npm run bench -- setup && npm run bench -- fetch && npm run bench -- selfcheck
@@ -248,6 +275,14 @@ The chart above uses candidates generated with thinking off, which makes enough
 candidates fail for selection to matter. Comparisons count only tasks where some
 candidates pass and some fail. Before running `select`, check the top of
 `bench/bench.ts` for the list of verifier methods and their API costs.
+
+`npm run bench -- cost --limit 30` measures what self-verify adds. For each
+task it times four parallel candidates and the default verifier, then compares
+them with one plain candidate: median and p90 latency, tokens, and dollars per
+task. It needs only `fetch` and `DEEPSEEK_API_KEY`, not the Python setup. Prices
+default to $0.15 / $0.60 per million input / output tokens; set
+`BENCH_PRICE_IN` and `BENCH_PRICE_OUT` and run `cost --report` to reprice. The
+table is written to `bench/runs/<BENCH_RUN>/cost.md`.
 
 ## Agentic engineering contract
 

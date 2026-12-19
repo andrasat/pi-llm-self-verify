@@ -20,10 +20,14 @@ const MAX_TEXT = 50_000;
 const DEFAULT_TOP_LOGPROBS = 20;
 const MAX_TOP_LOGPROBS = 20;
 const VERIFIER_REQUEST_TIMEOUT_MS = 5 * 60_000;
+const VERIFIER_RETRY_ATTEMPTS = 5;
+const VERIFIER_RETRY_BASE_MS = 500;
 const SCORE_TAGS = ["<score_A>", "<score_B>"] as const;
 const TYPESAFE_URL = "https://api.typesafe.ai/v1/systemone";
 // Pinned: aliases such as jev-latest move to new versions without notice.
 const DEFAULT_TYPESAFE_MODEL = "jev-1.13.0";
+const OPENCODE_GO_SYSTEMONE_URL = "https://opencode.ai/inference/go/systemone/v1/systemone";
+const DEFAULT_OPENCODE_GO_MODEL = "jev-1.14";
 const TYPESAFE_LEVELS = [
   "Fails the criterion",
   "Partly meets the criterion, with significant gaps or bugs",
@@ -71,6 +75,7 @@ export interface SelectionResult {
   ranking: number[];
   scores: number[];
   model: string;
+  provider: string;
   evals: number;
   pivots: number;
   runDir: string;
@@ -344,17 +349,27 @@ async function verifierConfig(root: string, options: VerifyOptions, settings?: J
   const requestedProvider = options.verifierProvider
     || process.env.VERIFIER_PROVIDER
     || (typeof effectiveSettings.provider === "string" ? effectiveSettings.provider : undefined);
-  if (requestedProvider?.toLowerCase() === "typesafe") {
-    const model = configuredModel || DEFAULT_TYPESAFE_MODEL;
-    if (!model.startsWith("jev-")) throw new Error("TypeSafe verifier models must be named jev-*");
+  const requestedProviderName = requestedProvider?.toLowerCase();
+  const isOpencodeGo = requestedProviderName === "opencode-go";
+  if (requestedProviderName === "typesafe" || isOpencodeGo) {
+    const model = configuredModel || (isOpencodeGo ? DEFAULT_OPENCODE_GO_MODEL : DEFAULT_TYPESAFE_MODEL);
+    if (!model.startsWith("jev-")) {
+      throw new Error(`${isOpencodeGo ? "OpenCode Go" : "TypeSafe"} verifier models must be named jev-*`);
+    }
     // The host is fixed, so a stored /login key cannot be sent elsewhere.
-    const apiKey = process.env.TYPESAFE_API_KEY || readAuthKey("typesafe");
-    if (!apiKey) throw new Error("set TYPESAFE_API_KEY or run /login typesafe for the TypeSafe verifier");
+    const apiKey = isOpencodeGo
+      ? process.env.OPENCODE_API_KEY || readAuthKey("opencode-go") || readAuthKey("opencode")
+      : process.env.TYPESAFE_API_KEY || readAuthKey("typesafe");
+    if (!apiKey) {
+      throw new Error(isOpencodeGo
+        ? "set OPENCODE_API_KEY or run /login opencode for the OpenCode Go verifier"
+        : "set TYPESAFE_API_KEY or run /login typesafe for the TypeSafe verifier");
+    }
     return {
       backend: "typesafe",
-      provider: "typesafe",
+      provider: isOpencodeGo ? "opencode-go" : "typesafe",
       model,
-      url: TYPESAFE_URL,
+      url: isOpencodeGo ? OPENCODE_GO_SYSTEMONE_URL : TYPESAFE_URL,
       apiKey,
       maxTokens: 0,
       topLogprobs: 0,
@@ -472,6 +487,32 @@ async function jsonResponse(response: Response, label: string): Promise<JsonObje
   return data;
 }
 
+function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      if (timer) clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function fetchWithRetry(url: string, init: RequestInit, signal?: AbortSignal): Promise<Response> {
+  for (let attempt = 0; ; attempt += 1) {
+    const response = await fetch(url, { ...init, signal });
+    const retryable = response.status === 429 || response.status >= 500;
+    if (!retryable || attempt >= VERIFIER_RETRY_ATTEMPTS) return response;
+    await response.body?.cancel().catch(() => {});
+    await waitForRetry(VERIFIER_RETRY_BASE_MS * 2 ** attempt, signal);
+  }
+}
+
 async function callOpenAI(config: VerifierConfig, prompt: string, signal?: AbortSignal): Promise<VerifierResponse> {
   const body: JsonObject = {
     model: config.model,
@@ -486,16 +527,15 @@ async function callOpenAI(config: VerifierConfig, prompt: string, signal?: Abort
     body.thinking = { type: config.thinking ? "enabled" : "disabled" };
     if (config.thinking && config.effort) body.reasoning_effort = config.effort;
   }
-  const response = await fetch(config.url, {
+  const response = await fetchWithRetry(config.url, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       ...(config.apiKey ? { authorization: `Bearer ${config.apiKey}` } : {}),
     },
     body: JSON.stringify(body),
-    signal,
     redirect: "error",
-  });
+  }, signal);
   const data = await jsonResponse(response, "verifier");
   const choices = data.choices;
   const choice = Array.isArray(choices) ? choices[0] : undefined;
@@ -518,7 +558,7 @@ async function callVertex(config: VerifierConfig, prompt: string, signal?: Abort
     logprobs: config.topLogprobs,
     ...(config.thinkingBudget !== undefined ? { thinkingConfig: { thinkingBudget: config.thinkingBudget } } : {}),
   };
-  const response = await fetch(config.url, {
+  const response = await fetchWithRetry(config.url, {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -529,9 +569,8 @@ async function callVertex(config: VerifierConfig, prompt: string, signal?: Abort
       contents: [{ role: "user", parts: [{ text: prompt }] }],
       generationConfig,
     }),
-    signal,
     redirect: "error",
-  });
+  }, signal);
   const data = await jsonResponse(response, "Vertex verifier");
   const candidate = Array.isArray(data.candidates) ? data.candidates[0] : undefined;
   if (!candidate || typeof candidate !== "object") throw new Error("Vertex verifier returned no candidate");
@@ -590,7 +629,9 @@ function scoreAtTag(positions: LogprobPosition[], tag: string): number {
     tokenText += position.token || "";
     if (!position.token?.trim()) continue;
     if ((tokenText.trimEnd().endsWith(tag) || tokenText.trimEnd().endsWith(tag.slice(0, -1))) && positions[index + 1]) {
-      distribution = positions[index + 1].top_logprobs;
+      let next = index + 1;
+      while (next < positions.length && !positions[next].token?.trim()) next += 1;
+      if (next < positions.length) distribution = positions[next].top_logprobs;
     }
   }
 
@@ -656,8 +697,12 @@ export function rankFromPairs(
 ): { winnerIndex: number; ranking: number[]; scores: number[] } {
   const wins = Array.from({ length: count }, () => 0);
   const comparisons = Array.from({ length: count }, () => 0);
+  const seen = new Set<string>();
   const accumulate = (pairs: [number, number][]) => {
     for (const [a, b] of pairs) {
+      const key = pairKey(a, b);
+      if (seen.has(key)) continue;
+      seen.add(key);
       const [scoreA, scoreB] = score(a, b);
       const probability = 1 / (1 + Math.exp(-(scoreA - scoreB)));
       wins[a] += probability;
@@ -782,13 +827,17 @@ async function typesafeScore(
     },
     criteria: TYPESAFE_LEVELS,
   }]));
-  const response = await fetch(config.url, {
+  const requestSignal = AbortSignal.any([AbortSignal.timeout(VERIFIER_REQUEST_TIMEOUT_MS), ...(signal ? [signal] : [])]);
+  const response = await fetchWithRetry(config.url, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${config.apiKey}` },
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${config.apiKey}`,
+      ...(config.provider === "opencode-go" ? { "user-agent": "pi-self-verify/0.1" } : {}),
+    },
     body: JSON.stringify({ model: config.model, state: { task, candidate_solution: candidate }, questions }),
     redirect: "error",
-    signal: AbortSignal.any([AbortSignal.timeout(VERIFIER_REQUEST_TIMEOUT_MS), ...(signal ? [signal] : [])]),
-  });
+  }, requestSignal);
   const answers = (await jsonResponse(response, "TypeSafe verifier")).answers as Record<string, { score?: unknown }> | undefined;
   const scores = criteria.map((_, index) => answers?.[`c${index}`]?.score);
   if (!scores.every((score): score is number => typeof score === "number" && Number.isFinite(score))) {
@@ -863,6 +912,7 @@ export async function runSelfVerify(options: VerifyOptions): Promise<SelectionRe
     ranking: selected.ranking,
     scores: selected.scores,
     model: config.model,
+    provider: config.provider,
     evals,
     pivots,
     runDir,
@@ -939,7 +989,7 @@ export function formatSelection(result: SelectionResult): string {
   return [
     `Self-verify selected candidate ${result.winnerIndex + 1}/${result.candidates.length}.`,
     result.model.startsWith("jev-")
-      ? `Verifier: ${result.model} (TypeSafe, one score per candidate).`
+      ? `Verifier: ${result.model} (${result.provider === "opencode-go" ? "OpenCode Go System One" : "TypeSafe"}, one score per candidate).`
       : `Verifier: ${result.model}; evaluations: ${result.evals}; pivots: ${result.pivots}.`,
     `Ranking: ${ranking}`,
     "",
