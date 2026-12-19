@@ -5,6 +5,7 @@ import {
   findProjectRoot,
   formatSelection,
   latestUserPrompt,
+  MAX_EVALS,
   runSelfVerify,
   type VerifyOptions,
 } from "../src/self-verify.ts";
@@ -15,10 +16,10 @@ const parameters = Type.Object({
     description: "Optional criterion name to evaluation question mapping",
   })),
   candidates: Type.Optional(Type.Integer({ minimum: 2, maximum: 5, description: "Number of independent candidates" })),
-  evals: Type.Optional(Type.Integer({ minimum: 1, description: "Repeated verifier evaluations per criterion" })),
+  evals: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_EVALS, description: "Repeated verifier evaluations per criterion" })),
   pivots: Type.Optional(Type.Integer({ minimum: 1, description: "Tournament pivot count" })),
   verifierModel: Type.Optional(Type.String({ description: "Verifier model id" })),
-  verifierProvider: Type.Optional(Type.String({ description: "Verifier backend: openai-compatible or vertex" })),
+  verifierProvider: Type.Optional(Type.String({ description: "Verifier backend: opencode-go, typesafe, vertex, or an OpenAI-compatible provider name" })),
   topLogprobs: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, description: "Top token alternatives to request" })),
 });
 

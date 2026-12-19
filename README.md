@@ -98,7 +98,7 @@ a repository settings file must not select where a stored credential is sent.
 | `VERIFIER_MODEL` | `model` | Verifier model id |
 | `VERIFIER_TOP_LOGPROBS` | `topLogprobs` | Alternatives per token, `1`–`20` (default `20`) |
 | `VERIFIER_MAX_TOKENS` | `maxTokens` | Generic verifier output budget |
-| `VERIFIER_EVALS` | `evals` | Repeated evaluations |
+| `VERIFIER_EVALS` | `evals` | Repeated evaluations, `1`–`10` |
 | `VERIFIER_PIVOTS` | `pivots` | Tournament pivots |
 | — | `candidates` | Candidate count, `2`–`5`; tool argument is `candidates` |
 | `DEEPSEEK_EFFORT` | `effort` | DeepSeek reasoning effort (`off`, `low`, `high`, `max`); `high` is the default, and lower settings select less accurately |
@@ -236,7 +236,9 @@ Runs write the task, criteria, candidates, winner, and scores to:
 ```
 
 The trail is intended as a local training/evaluation record and can contain
-sensitive prompt or source text. On POSIX, artifact directories are enforced
+sensitive prompt or source text. It records the verifier `backend` and
+`provider`, the effective scoring `criteria`, and `evals`/`pivots` (both `null`
+for one-shot System One runs). On POSIX, artifact directories are enforced
 `0700` and files `0600`. Keep these paths ignored and review your project's data
 policy before sharing them.
 
