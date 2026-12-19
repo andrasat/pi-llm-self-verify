@@ -13,6 +13,7 @@ export const DEFAULT_CRITERIA: Record<string, string> = {
 const DEFAULT_CANDIDATES = 3;
 const DEFAULT_EVALS = 2;
 const DEFAULT_PIVOTS = 1;
+export const MAX_EVALS = 10;
 const MAX_CANDIDATES = 5;
 const CANDIDATE_CONCURRENCY = 2;
 const MAX_CRITERIA = 4;
@@ -857,9 +858,14 @@ export async function runSelfVerify(options: VerifyOptions): Promise<SelectionRe
   if (candidateCount < 2 || candidateCount > MAX_CANDIDATES) {
     throw new Error(`candidateCount must be between 2 and ${MAX_CANDIDATES}`);
   }
+  if (evals > MAX_EVALS) throw new Error(`evals must be between 1 and ${MAX_EVALS}`);
   if (pivots > candidateCount) throw new Error("pivots cannot exceed candidateCount");
 
   const config = await verifierConfig(root, options, settings);
+  const oneShot = config.backend === "typesafe";
+  const scoringCriteria = oneShot && !options.criteria
+    ? criteria.filter(({ name }) => name === "Correctness")
+    : criteria;
   const verifyDir = join(root, ".pi", "verify");
   const candidatesDir = join(verifyDir, "candidates");
   const runDir = join(candidatesDir, `${Date.now()}-${randomUUID().slice(0, 8)}`);
@@ -883,8 +889,8 @@ export async function runSelfVerify(options: VerifyOptions): Promise<SelectionRe
   );
   await Promise.all(candidates.map((candidate, index) => secureWrite(join(runDir, `cand_${index + 1}.md`), candidate)));
 
-  const selected = config.backend === "typesafe"
-    ? await rankWithTypesafe(config, options, candidates, criteria)
+  const selected = oneShot
+    ? await rankWithTypesafe(config, options, candidates, scoringCriteria)
     : await rankWithTournament(config, options, candidates, criteria, evals, pivots);
   const winner = candidates[selected.winnerIndex];
   await secureWrite(join(runDir, "winner.md"), winner);
@@ -892,10 +898,12 @@ export async function runSelfVerify(options: VerifyOptions): Promise<SelectionRe
   const entry = {
     timestamp: new Date().toISOString(),
     project: basename(root),
+    backend: config.backend,
+    provider: config.provider,
     model: config.model,
-    evals,
-    pivots,
-    criteria: Object.fromEntries(criteria.map(({ name, description }) => [name, description])),
+    evals: oneShot ? null : evals,
+    pivots: oneShot ? null : pivots,
+    criteria: Object.fromEntries(scoringCriteria.map(({ name, description }) => [name, description])),
     problem: options.task,
     candidates,
     scores: Object.fromEntries(selected.scores.map((score, index) => [`cand_${index + 1}`, Number(score.toFixed(4))])),
@@ -926,11 +934,9 @@ async function rankWithTypesafe(
   candidates: string[],
   criteria: Criterion[],
 ): Promise<{ winnerIndex: number; ranking: number[]; scores: number[] }> {
-  // On the benchmark, Correctness alone selected best; custom criteria are used as given.
-  const scoring = options.criteria ? criteria : criteria.filter(({ name }) => name === "Correctness");
   options.onProgress?.(`Scoring candidates with ${config.model}...`);
   const scores = await Promise.all(candidates.map((candidate) =>
-    typesafeScore(config, options.task, candidate, scoring, options.signal)));
+    typesafeScore(config, options.task, candidate, criteria, options.signal)));
   const ranking = scores.map((_, index) => index).sort((a, b) => scores[b] - scores[a] || a - b);
   return { winnerIndex: ranking[0], ranking, scores };
 }

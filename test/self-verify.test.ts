@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -35,6 +35,16 @@ test("normalizes criteria and validates positive integers", () => {
   assert.equal(positiveInt(undefined, "count", 3), 3);
   assert.throws(() => positiveInt(0, "count", 3), /positive integer/);
   assert.throws(() => normalizeCriteria({}), /1-4/);
+});
+
+test("rejects more than the maximum repeated evaluations", async () => {
+  await assert.rejects(runSelfVerify({
+    cwd: process.cwd(),
+    task: "test",
+    candidateCount: 2,
+    evals: 11,
+    runCommand: async () => { throw new Error("must not generate"); },
+  }), /evals must be between 1 and 10/);
 });
 
 function openAIResponse(a: string, b: string): Response {
@@ -182,6 +192,53 @@ test("does not let a provider setting authorize a custom endpoint", async () => 
         code: 0,
       }),
     });
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [name, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("only reuses a stored provider key for its own host", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-self-verify-stored-key-"));
+  await mkdir(join(root, ".git"));
+  await writeFile(join(root, "auth.json"), JSON.stringify({ deepseek: { type: "api_key", key: "stored-secret" } }));
+  const originalFetch = globalThis.fetch;
+  const names = [
+    "PI_CODING_AGENT_DIR", "VERIFIER_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "VERIFIER_AUTH_PROVIDER",
+    "VERIFIER_MODEL", "VERIFIER_PROVIDER", "VERIFIER_BASE_URL", "OPENAI_BASE_URL", "VERIFIER_EVALS", "VERIFIER_PIVOTS",
+    "DEEPSEEK_EFFORT", "VERIFIER_TOP_LOGPROBS", "VERIFIER_MAX_TOKENS", "OPENCODE_API_KEY", "TYPESAFE_API_KEY",
+  ];
+  const original = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  for (const name of names) delete process.env[name];
+  process.env.PI_CODING_AGENT_DIR = root;
+  process.env.VERIFIER_MODEL = "deepseek-v4-flash";
+  process.env.VERIFIER_EVALS = "1";
+  process.env.VERIFIER_PIVOTS = "1";
+  const runCommand = async () => ({
+    stdout: JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", content: [{ type: "text", text: "candidate" }] },
+    }),
+    stderr: "",
+    code: 0,
+  });
+  try {
+    process.env.VERIFIER_BASE_URL = "https://example.test/v1";
+    globalThis.fetch = async () => assert.fail("stored key must not be sent to a custom endpoint");
+    await assert.rejects(runSelfVerify({ cwd: root, task: "choose", candidateCount: 2, runCommand }), /no verifier API key/);
+
+    delete process.env.VERIFIER_BASE_URL;
+    globalThis.fetch = async (input, init) => {
+      assert.equal(String(input), "https://api.deepseek.com/chat/completions");
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer stored-secret");
+      return openAIResponse("A", "T");
+    };
+    const result = await runSelfVerify({ cwd: root, task: "choose", candidateCount: 2, runCommand });
+    assert.equal(result.winnerIndex, 0);
   } finally {
     globalThis.fetch = originalFetch;
     for (const [name, value] of Object.entries(original)) {
@@ -408,6 +465,55 @@ test("does not retry non-transient verifier errors", async () => {
   }
 });
 
+test("records effective criteria and provider in the trail for one-shot verifiers", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-self-verify-trail-"));
+  await mkdir(join(root, ".git"));
+  const originalFetch = globalThis.fetch;
+  const names = [
+    "OPENCODE_API_KEY", "VERIFIER_API_KEY", "TYPESAFE_API_KEY", "VERIFIER_MODEL", "VERIFIER_PROVIDER",
+    "VERIFIER_BASE_URL", "OPENAI_BASE_URL", "VERIFIER_EVALS", "VERIFIER_PIVOTS", "PI_CODING_AGENT_DIR",
+    "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_EFFORT", "VERIFIER_TOP_LOGPROBS", "VERIFIER_MAX_TOKENS",
+  ];
+  const original = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  for (const name of names) delete process.env[name];
+  process.env.VERIFIER_PROVIDER = "opencode-go";
+  process.env.OPENCODE_API_KEY = "go-test-key";
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as { state: { candidate_solution: string } };
+    const score = body.state.candidate_solution === "candidate 2" ? 3 : 1;
+    return new Response(JSON.stringify({ answers: { c0: { type: "score", score } } }), { status: 200 });
+  };
+  let generated = 0;
+  try {
+    const result = await runSelfVerify({
+      cwd: root,
+      task: "choose a candidate",
+      candidateCount: 2,
+      runCommand: async () => ({
+        stdout: JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: `candidate ${++generated}` }] },
+        }),
+        stderr: "",
+        code: 0,
+      }),
+    });
+    const trail = JSON.parse((await readFile(result.trailPath, "utf8")).trim().split("\n").at(-1)!) as Record<string, unknown>;
+    assert.equal(trail.provider, "opencode-go");
+    assert.equal(trail.backend, "typesafe");
+    assert.deepEqual(Object.keys(trail.criteria as Record<string, string>), ["Correctness"]);
+    assert.equal(trail.evals, null);
+    assert.equal(trail.pivots, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [name, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("uses safe verify settings", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-self-verify-settings-"));
   await mkdir(join(root, ".git"));
@@ -616,8 +722,11 @@ test("runs a read-only candidate selection and records artifacts", async () => {
       topLogprobs: 5,
       runCommand: async (_command, args) => {
         // Candidates must not load project resources or extensions, even in a trusted project.
-        assert.ok(args.includes("--no-approve") && args.includes("--no-extensions"));
+        for (const flag of ["--no-approve", "--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates"]) {
+          assert.ok(args.includes(flag), `missing ${flag}`);
+        }
         assert.ok(!args.includes("--approve"));
+        assert.deepEqual(args.slice(args.indexOf("--tools"), args.indexOf("--tools") + 2), ["--tools", "read,grep,find,ls"]);
         generated += 1;
         return {
           stdout: JSON.stringify({
