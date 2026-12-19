@@ -7,3 +7,4 @@ coverage/
 bench/.venv/
 bench/data/
 bench/runs/
+.env

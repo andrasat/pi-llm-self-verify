@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import selfVerify from "../extensions/self-verify.ts";
 import {
   findProjectRoot,
   latestUserPrompt,
@@ -14,6 +15,18 @@ import {
   runSelfVerify,
   scoreResponse,
 } from "../src/self-verify.ts";
+
+test("registers self_verify without proactive prompt guidelines", () => {
+  const tools: Record<string, unknown>[] = [];
+  const pi = {
+    registerTool: (tool: Record<string, unknown>) => { tools.push(tool); },
+    registerCommand: () => {},
+  };
+  selfVerify(pi as unknown as Parameters<typeof selfVerify>[0]);
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].name, "self_verify");
+  assert.equal(tools[0].promptGuidelines, undefined);
+});
 
 test("normalizes criteria and validates positive integers", () => {
   assert.deepEqual(normalizeCriteria(["correctness"]), [
@@ -51,6 +64,24 @@ test("requires usable top-logprob scores on the A-T scale", () => {
   }
 });
 
+test("skips whitespace tokens between a score tag and its letter", () => {
+  const response = {
+    text: "",
+    positions: [
+      { token: "<score_A>" },
+      { token: "\n", top_logprobs: [{ token: "\n", logprob: 0 }] },
+      { token: " ", top_logprobs: [] },
+      { token: " A", top_logprobs: [{ token: "A", logprob: 0 }] },
+      { token: "</score_A>" },
+      { token: "<score_B>" },
+      { token: "\n" },
+      { token: " T", top_logprobs: [{ token: "T", logprob: 0 }] },
+      { token: "</score_B>" },
+    ],
+  };
+  assert.deepEqual(scoreResponse(response), [1, 0]);
+});
+
 test("builds ring and pivot tournament pairs", () => {
   const ring = ringPairs(4, () => 0.5);
   assert.equal(ring.length, 4);
@@ -60,6 +91,18 @@ test("builds ring and pivot tournament pairs", () => {
   const ranked = rankFromPairs(3, [[0, 1], [1, 2], [2, 0]], 1, (a, b) => [a, b]);
   assert.equal(ranked.winnerIndex, 2);
   assert.deepEqual(ranked.ranking, [2, 1, 0]);
+});
+
+test("does not reweight ring pairs during the pivot pass", () => {
+  const ring: [number, number][] = [[0, 1], [1, 2], [2, 0]];
+  // 0 beats 1, 1 beats 2, 2 beats 0: a cycle where every ring score is 0.5.
+  const cycle = (a: number, b: number): [number, number] => {
+    const aWins = (a === 0 && b === 1) || (a === 1 && b === 2) || (a === 2 && b === 0);
+    return aWins ? [1, 0] : [0, 1];
+  };
+  const ringOnly = rankFromPairs(3, ring, 0, cycle);
+  const withPivot = rankFromPairs(3, ring, 1, cycle);
+  assert.deepEqual(withPivot, ringOnly);
 });
 
 test("finds the latest real user prompt", () => {
@@ -197,6 +240,164 @@ test("scores each candidate on correctness with the TypeSafe verifier", async ()
     assert.equal(result.winner, "candidate 2");
     assert.deepEqual(result.ranking.map((index) => result.candidates[index]), ["candidate 2", "candidate 3", "candidate 1"]);
     assert.equal(result.model, "jev-1.13.0");
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [name, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("scores candidates with the OpenCode Go System One verifier", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-self-verify-opencode-go-"));
+  await mkdir(join(root, ".git"));
+  const originalFetch = globalThis.fetch;
+  const names = [
+    "OPENCODE_API_KEY", "VERIFIER_API_KEY", "TYPESAFE_API_KEY", "VERIFIER_MODEL", "VERIFIER_PROVIDER",
+    "VERIFIER_BASE_URL", "OPENAI_BASE_URL", "VERIFIER_EVALS", "VERIFIER_PIVOTS", "PI_CODING_AGENT_DIR",
+    "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_EFFORT", "VERIFIER_TOP_LOGPROBS", "VERIFIER_MAX_TOKENS",
+  ];
+  const original = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  for (const name of names) delete process.env[name];
+  process.env.VERIFIER_PROVIDER = "opencode-go";
+  process.env.OPENCODE_API_KEY = "go-test-key";
+  const levels = new Map([["candidate 1", 1], ["candidate 2", 3]]);
+  globalThis.fetch = async (input, init) => {
+    assert.equal(String(input), "https://opencode.ai/inference/go/systemone/v1/systemone");
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("authorization"), "Bearer go-test-key");
+    assert.match(headers.get("user-agent") ?? "", /^pi-self-verify/);
+    const body = JSON.parse(String(init?.body)) as {
+      model: string; state: { task: string; candidate_solution: string };
+      questions: Record<string, { instructions: { criterion: string } }>;
+    };
+    assert.equal(body.model, "jev-1.14");
+    assert.equal(body.state.task, "choose a candidate");
+    assert.deepEqual(Object.values(body.questions).map((question) => question.instructions.criterion),
+      ["Correctness: Does the candidate correctly and completely solve the task?"]);
+    return new Response(JSON.stringify({ answers: { c0: { type: "score", score: levels.get(body.state.candidate_solution)! } } }), { status: 200 });
+  };
+  let generated = 0;
+  try {
+    const result = await runSelfVerify({
+      cwd: root,
+      task: "choose a candidate",
+      candidateCount: 2,
+      runCommand: async () => ({
+        stdout: JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: `candidate ${++generated}` }] },
+        }),
+        stderr: "",
+        code: 0,
+      }),
+    });
+    assert.equal(result.winner, "candidate 2");
+    assert.equal(result.model, "jev-1.14");
+    assert.equal(result.provider, "opencode-go");
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [name, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("retries transient verifier failures before scoring", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-self-verify-retry-"));
+  await mkdir(join(root, ".git"));
+  const originalFetch = globalThis.fetch;
+  const names = [
+    "OPENCODE_API_KEY", "VERIFIER_API_KEY", "TYPESAFE_API_KEY", "VERIFIER_MODEL", "VERIFIER_PROVIDER",
+    "VERIFIER_BASE_URL", "OPENAI_BASE_URL", "VERIFIER_EVALS", "VERIFIER_PIVOTS", "PI_CODING_AGENT_DIR",
+    "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_EFFORT", "VERIFIER_TOP_LOGPROBS", "VERIFIER_MAX_TOKENS",
+  ];
+  const original = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  for (const name of names) delete process.env[name];
+  process.env.VERIFIER_PROVIDER = "opencode-go";
+  process.env.OPENCODE_API_KEY = "go-test-key";
+  let calls = 0;
+  const attempts = new Map<string, number>();
+  globalThis.fetch = async (_input, init) => {
+    calls += 1;
+    const body = JSON.parse(String(init?.body)) as { state: { candidate_solution: string } };
+    const candidate = body.state.candidate_solution;
+    const attempt = (attempts.get(candidate) ?? 0) + 1;
+    attempts.set(candidate, attempt);
+    if (candidate.includes("1") && attempt === 1) {
+      return new Response('{"error":{"message":"rate limited"}}', { status: 429 });
+    }
+    if (candidate.includes("1") && attempt === 2) {
+      return new Response('{"error":{"message":"server error"}}', { status: 503 });
+    }
+    const score = candidate.includes("2") ? 3 : 2;
+    return new Response(JSON.stringify({ answers: { c0: { type: "score", score } } }), { status: 200 });
+  };
+  let generated = 0;
+  try {
+    const result = await runSelfVerify({
+      cwd: root,
+      task: "choose a candidate",
+      candidateCount: 2,
+      runCommand: async () => ({
+        stdout: JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: `candidate ${++generated}` }] },
+        }),
+        stderr: "",
+        code: 0,
+      }),
+    });
+    assert.equal(result.winner, "candidate 2");
+    assert.equal(calls, 4);
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [name, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("does not retry non-transient verifier errors", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-self-verify-no-retry-"));
+  await mkdir(join(root, ".git"));
+  const originalFetch = globalThis.fetch;
+  const names = [
+    "OPENCODE_API_KEY", "VERIFIER_API_KEY", "TYPESAFE_API_KEY", "VERIFIER_MODEL", "VERIFIER_PROVIDER",
+    "VERIFIER_BASE_URL", "OPENAI_BASE_URL", "VERIFIER_EVALS", "VERIFIER_PIVOTS", "PI_CODING_AGENT_DIR",
+    "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_EFFORT", "VERIFIER_TOP_LOGPROBS", "VERIFIER_MAX_TOKENS",
+  ];
+  const original = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  for (const name of names) delete process.env[name];
+  process.env.VERIFIER_PROVIDER = "opencode-go";
+  process.env.OPENCODE_API_KEY = "go-test-key";
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return new Response('{"error":{"type":"invalid_request_error","message":"bad request"}}', { status: 400 });
+  };
+  let generated = 0;
+  try {
+    await assert.rejects(runSelfVerify({
+      cwd: root,
+      task: "choose a candidate",
+      candidateCount: 2,
+      runCommand: async () => ({
+        stdout: JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: `candidate ${++generated}` }] },
+        }),
+        stderr: "",
+        code: 0,
+      }),
+    }), /failed \(400\)/);
+    assert.equal(calls, 2);
   } finally {
     globalThis.fetch = originalFetch;
     for (const [name, value] of Object.entries(original)) {
