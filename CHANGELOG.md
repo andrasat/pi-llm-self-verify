@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.0-rc.6 - 2026-12-19
+
+- Add an optional OpenCode Go System One verifier backend
+  (`VERIFIER_PROVIDER=opencode-go`, default `jev-1.14`). It reads
+  `OPENCODE_API_KEY` or a Pi credential from `/login opencode`; the key is only
+  sent to `opencode.ai`.
+- Retry transient verifier HTTP `429` and `5xx` responses with exponential
+  backoff, up to five times. Skip whitespace tokens between score tags and their
+  letters so valid verifier responses are not rejected.
+- Stop double-counting ring pairs during the pivot pass in tournament ranking.
+- Make `self_verify` opt-in: remove proactive prompt guidelines and scope skill
+  instructions to explicit user requests.
+- Record verifier backend, provider, effective scoring criteria, and one-shot
+  `evals`/`pivots` as `null` in trail entries. Cap `evals` at 10.
+- Add regression coverage for stored provider key host checks and candidate
+  isolation flags.
+- Extend the development benchmark with OpenCode Go transport, a cost report,
+  and `.env.example`; document the OpenCode Go Chat Completions logprob
+  limitation.
+
 ## 0.1.0-rc.5 - 2026-10-18
 
 - Security: start candidate subprocesses with `--no-approve` instead of
